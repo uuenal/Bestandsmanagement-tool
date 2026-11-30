@@ -39,20 +39,24 @@ Private Const SAP_ADD_COLUMN As String = "Zeugnis-Nr|Zeugnisnummer|Certificate N
 Private Const SAP_EXPORT As String = "SHIELD_SAP_EXPORT.XLSX"
 Private Const DUMMY_DEFAULT As String = "GCE1093120P0111"
 
-' ----- SCM order list: sheet with "Part ID" in column C, data from row 7 (1-based columns) -----
-Private Const OL_FIRST_ROW As Long = 7
-Private Const OL_PART As Long = 3
-Private Const OL_REV As Long = 4
-Private Const OL_DESC As Long = 5
-Private Const OL_COMMENT As Long = 26
-Private Const OL_SAPID As Long = 28
-Private Const OL_DECMS As Long = 31
-Private Const OL_SUPPLIER As Long = 38
-Private Const OL_ORDERNO As Long = 47
-Private Const OL_ORDERQTY As Long = 49
-Private Const OL_EXPECTED As Long = 55
-Private Const OL_STATUS As Long = 61
-Private Const OL_LASTCOL As Long = 61
+' ----- SCM order list (Master OL_SHIELD.xlsm on SharePoint) -----
+' Columns are found by their header text, so moved columns do not matter.
+' Alternatives separated by |, the first header found wins.
+Private Const OL_DEFAULT As String = "https://sites.collaboration.abb.com/sites/Global_ELDS-DTB_Shield/Shared%20Documents/4.%20Supply%20Chain%20Management/001.%20Order%20Tracking/Master%20OL_SHIELD.xlsm"
+Private Const OLH_PART As String = "Material ID|Part ID"
+Private Const OLH_REV As String = "Rev.|Rev|Revision"
+Private Const OLH_DESC As String = "Description"
+Private Const OLH_COMMENT As String = "SCM Comment|Comment"
+Private Const OLH_SAPID As String = "SAP ID"
+Private Const OLH_KANBAN As String = "KANBAN|Stock DECMS"
+Private Const OLH_SUPPLIER As String = "Supplier"
+Private Const OLH_ORDERNO As String = "Order No.|Order No|PO No."
+Private Const OLH_ORDERQTY As String = "Order Quantity|Order Qty"
+Private Const OLH_EXPECTED As String = "Delivery Date|Expected"
+Private Const OLH_STATUS As String = "Status"
+' index of each field in the column map
+Private Const OC_PART As Long = 1, OC_REV As Long = 2, OC_DESC As Long = 3, OC_COMMENT As Long = 4, OC_SAPID As Long = 5, OC_KANBAN As Long = 6
+Private Const OC_SUPPLIER As Long = 7, OC_ORDERNO As Long = 8, OC_ORDERQTY As Long = 9, OC_EXPECTED As Long = 10, OC_STATUS As Long = 11, OC_COUNT As Long = 11
 
 ' ----- layout -----
 Private Const BOM_HDR As Long = 3                 ' header row on sheet BOM (data below)
@@ -515,16 +519,17 @@ End Sub
 
 ' =====================================================================
 '  3  UPDATE ORDER LIST  (SharePoint file - opened READ ONLY, never saved)
+'  Always reads the current file from SharePoint (path on the Start sheet,
+'  empty = Master OL_SHIELD.xlsm). Columns are found by their headers.
 ' =====================================================================
 Public Sub UpdateOrderList()
     Dim path As String, fname As String, wb As Workbook, ws As Worksheet, sh As Worksheet
-    Dim openedHere As Boolean, secOld As Long, v As Variant, lastRow As Long, r As Long, msg As String
+    Dim openedHere As Boolean, secOld As Long, v As Variant, lastRow As Long, lastCol As Long, msg As String
+    Dim hdr As Long, cols() As Long, missing As String, pick As Variant
 
     path = CleanPath(Setting("OLPath"))
     If path = "" Then
-        path = CleanPath(InputBox("Paste the path of the SHIELD order list." & vbCrLf & vbCrLf & _
-               "Open the order list in the Excel desktop app > File > Info > Copy path.", "Order list path"))
-        If path = "" Then Exit Sub
+        path = OL_DEFAULT
         SetSetting "OLPath", path
     End If
     If InStr(1, path, "/:x:/", vbTextCompare) > 0 Then
@@ -534,49 +539,48 @@ Public Sub UpdateOrderList()
     End If
 
     fname = FileNameOf(path)
-    Application.StatusBar = "Opening the order list (read only) ..."
+    Application.StatusBar = "Opening the order list from SharePoint (read only) ..."
     Application.ScreenUpdating = False
     For Each wb In Application.Workbooks
         If StrComp(wb.Name, fname, vbTextCompare) = 0 And wb.Name <> ThisWorkbook.Name Then Exit For
     Next wb
     If wb Is Nothing Then
-        secOld = Application.AutomationSecurity
-        Application.AutomationSecurity = 3                   ' no macros from that file
-        Application.DisplayAlerts = False
-        On Error Resume Next
-        Set wb = Workbooks.Open(Filename:=path, UpdateLinks:=0, ReadOnly:=True, _
-                                IgnoreReadOnlyRecommended:=True, Notify:=False, AddToMru:=False)
-        msg = Err.Description
-        On Error GoTo 0
-        Application.DisplayAlerts = True
-        Application.AutomationSecurity = secOld
+        Set wb = OpenOrderListFile(path, msg)
         If wb Is Nothing Then
             Application.ScreenUpdating = True: Application.StatusBar = False
-            MsgBox "Could not open the order list:" & vbCrLf & path & vbCrLf & vbCrLf & msg & vbCrLf & vbCrLf & _
-                   "Check the path on the Start sheet (File > Info > Copy path) and that you are signed in to SharePoint.", vbExclamation
-            Exit Sub
+            If MsgBox("Could not open the order list:" & vbCrLf & path & vbCrLf & vbCrLf & msg & vbCrLf & vbCrLf & _
+                      "Check the path on the Start sheet and that you are signed in to SharePoint." & vbCrLf & vbCrLf & _
+                      "Select a saved copy of the order list instead?", vbYesNo + vbExclamation) = vbNo Then Exit Sub
+            pick = Application.GetOpenFilename("Excel files (*.xls*),*.xls*", , "Select the order list (Master OL)")
+            If VarType(pick) = vbBoolean Then Exit Sub
+            Application.ScreenUpdating = False
+            Set wb = OpenOrderListFile(CStr(pick), msg)
+            If wb Is Nothing Then Application.ScreenUpdating = True: MsgBox "Could not open " & pick & vbCrLf & msg, vbExclamation: Exit Sub
+            fname = wb.Name
         End If
         openedHere = True
     End If
 
     On Error GoTo Fail
-    ' the sheet with "Part ID" as header of column C (the file also holds Windchill BOM sheets)
+    ' the sheet that has the headers "Material ID" (or "Part ID") and "Status" in one row
     For Each sh In wb.Worksheets
-        For r = 1 To OL_FIRST_ROW - 1
-            If LCase$(Trim$(SafeStr(sh.Cells(r, OL_PART).Value))) = "part id" Then Set ws = sh: Exit For
-        Next r
-        If Not ws Is Nothing Then Exit For
+        If OlFindColumns(sh, hdr, cols) Then Set ws = sh: Exit For
     Next sh
-    If ws Is Nothing Then Err.Raise vbObjectError + 301, , "No sheet with 'Part ID' in column C found in " & fname & "."
-    lastRow = ws.Cells(ws.Rows.Count, OL_PART).End(xlUp).Row
-    If lastRow < OL_FIRST_ROW Then Err.Raise vbObjectError + 302, , "No data below row " & OL_FIRST_ROW & " on sheet '" & ws.Name & "'."
-    v = ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, OL_LASTCOL)).Value
+    If ws Is Nothing Then Err.Raise vbObjectError + 301, , "No sheet with the headers 'Material ID' and 'Status' found in " & fname & "."
+    lastRow = ws.Cells(ws.Rows.Count, cols(OC_PART)).End(xlUp).Row
+    If lastRow <= hdr Then Err.Raise vbObjectError + 302, , "No data below the header row " & hdr & " on sheet '" & ws.Name & "'."
+    lastCol = ws.Cells(hdr, ws.Columns.Count).End(xlToLeft).Column
+    v = ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol)).Value
     msg = fname & " / " & ws.Name
     If openedHere Then wb.Close SaveChanges:=False
     Set wb = Nothing
 
-    WriteOrderList v, msg
+    If cols(OC_ORDERNO) = 0 Then missing = missing & " Order No."
+    If cols(OC_EXPECTED) = 0 Then missing = missing & " Delivery Date"
+    If cols(OC_SUPPLIER) = 0 Then missing = missing & " Supplier"
+    WriteOrderList v, hdr + 1, cols, msg
     Application.StatusBar = False
+    If missing <> "" Then MsgBox "Note: these columns were not found in the order list and stay empty:" & missing, vbInformation
     Exit Sub
 Fail:
     msg = Err.Description
@@ -587,26 +591,77 @@ Fail:
     MsgBox "Update order list stopped: " & msg, vbExclamation
 End Sub
 
-Private Sub WriteOrderList(v As Variant, ByVal source As String)
+' opens the order list read-only, without its macros and without links; Nothing + msg on failure
+Private Function OpenOrderListFile(ByVal path As String, ByRef msg As String) As Workbook
+    Dim secOld As Long, wb As Workbook
+    secOld = Application.AutomationSecurity
+    Application.AutomationSecurity = 3                       ' no macros from that file
+    Application.DisplayAlerts = False
+    On Error Resume Next
+    Set wb = Workbooks.Open(Filename:=path, UpdateLinks:=0, ReadOnly:=True, _
+                            IgnoreReadOnlyRecommended:=True, Notify:=False, AddToMru:=False)
+    If wb Is Nothing Then
+        Err.Clear
+        Set wb = Workbooks.Open(Filename:=Replace(path, "%20", " "), UpdateLinks:=0, ReadOnly:=True, _
+                                IgnoreReadOnlyRecommended:=True, Notify:=False, AddToMru:=False)
+    End If
+    msg = Err.Description
+    On Error GoTo 0
+    Application.DisplayAlerts = True
+    Application.AutomationSecurity = secOld
+    If Not wb Is Nothing Then wb.Windows(1).Visible = False
+    Set OpenOrderListFile = wb
+End Function
+
+' finds the header row (rows 1-15) and the column of every field; True if part + status were found
+Private Function OlFindColumns(ws As Worksheet, ByRef hdr As Long, ByRef cols() As Long) As Boolean
+    Dim r As Long, v As Variant, heads As Variant, f As Long, c As Long, alt As Variant, h As String
+    heads = Array("", OLH_PART, OLH_REV, OLH_DESC, OLH_COMMENT, OLH_SAPID, OLH_KANBAN, OLH_SUPPLIER, OLH_ORDERNO, OLH_ORDERQTY, OLH_EXPECTED, OLH_STATUS)
+    On Error Resume Next
+    v = ws.Range(ws.Cells(1, 1), ws.Cells(15, 200)).Value
+    If Err.Number <> 0 Then Exit Function
+    On Error GoTo 0
+    For r = 1 To 15
+        ReDim cols(1 To OC_COUNT)
+        For f = 1 To OC_COUNT
+            For Each alt In Split(heads(f), "|")
+                For c = 1 To 200
+                    h = Trim$(Replace(Replace(SafeStr(v(r, c)), Chr(160), " "), vbLf, " "))
+                    If StrComp(h, CStr(alt), vbTextCompare) = 0 Then cols(f) = c: Exit For
+                Next c
+                If cols(f) > 0 Then Exit For
+            Next alt
+        Next f
+        If cols(OC_PART) > 0 And cols(OC_STATUS) > 0 Then hdr = r: OlFindColumns = True: Exit Function
+    Next r
+End Function
+
+' value of field f in row r (Empty if the column does not exist)
+Private Function OlVal(v As Variant, ByVal r As Long, cols() As Long, ByVal f As Long) As Variant
+    If cols(f) = 0 Then OlVal = Empty Else OlVal = v(r, cols(f))
+End Function
+
+Private Sub WriteOrderList(v As Variant, ByVal firstRow As Long, cols() As Long, ByVal source As String)
     Dim d As Object, ord As Collection, r As Long, k As Long, pid As String, cls As String
     Dim a As Variant, out() As Variant, ws As Worksheet, isNew As Boolean, ex As Variant, key As Variant, nLines As Long
+    Dim q As Variant, kb As Variant, kbNum As Double
 
     Set d = CreateObject("Scripting.Dictionary")
     Set ord = New Collection
-    For r = OL_FIRST_ROW To UBound(v, 1)
-        pid = CleanNum(SafeStr(v(r, OL_PART)))
+    For r = firstRow To UBound(v, 1)
+        pid = CleanNum(SafeStr(OlVal(v, r, cols, OC_PART)))
         If pid <> "" Then
             nLines = nLines + 1
-            cls = OrderClass(SafeStr(v(r, OL_STATUS)))
-            ex = ParseDateLoose(v(r, OL_EXPECTED))
+            cls = OrderClass(SafeStr(OlVal(v, r, cols, OC_STATUS)))
+            ex = ParseDateLoose(OlVal(v, r, cols, OC_EXPECTED))
             If Not d.Exists(pid) Then
-                ' 0 rev, 1 desc, 2 order status, 3 expected, 4 qty, 5 order no, 6 supplier, 7 SAP ID, 8 DECMS, 9 raw status, 10 comment, 11 lines
+                ' 0 rev, 1 desc, 2 order status, 3 expected, 4 qty, 5 order no, 6 supplier, 7 SAP ID, 8 Kanban/DECMS, 9 raw status, 10 comment, 11 lines
                 d.Add pid, Array("", "", "", Empty, 0#, "", "", "", Empty, "", "", 0)
                 ord.Add pid
             End If
             a = d(pid)
-            a(0) = AddUnique(a(0), SafeStr(v(r, OL_REV)))
-            If a(1) = "" Then a(1) = Trim$(SafeStr(v(r, OL_DESC)))
+            a(0) = AddUnique(a(0), SafeStr(OlVal(v, r, cols, OC_REV)))
+            If a(1) = "" Then a(1) = Trim$(SafeStr(OlVal(v, r, cols, OC_DESC)))
             ' several lines per part: On order beats Delivered beats Not ordered
             If cls = "On order" Then
                 If a(2) <> "On order" Then a(3) = Empty
@@ -617,18 +672,26 @@ Private Sub WriteOrderList(v As Variant, ByVal source As String)
                 End If
                 a(3) = MaxV(a(3), ex)
             End If
-            If IsNumeric(v(r, OL_ORDERQTY)) And Not IsEmpty(v(r, OL_ORDERQTY)) Then a(4) = a(4) + CDbl(v(r, OL_ORDERQTY))
-            a(5) = AddUnique(a(5), SafeStr(v(r, OL_ORDERNO)))
-            a(6) = AddUnique(a(6), SafeStr(v(r, OL_SUPPLIER)))
-            If a(7) = "" Then a(7) = CleanNum(SafeStr(v(r, OL_SAPID)))
-            If IsNumeric(v(r, OL_DECMS)) And Not IsEmpty(v(r, OL_DECMS)) Then a(8) = MaxV(a(8), CDbl(v(r, OL_DECMS)))
-            a(9) = AddUnique(a(9), SafeStr(v(r, OL_STATUS)))
-            a(10) = AddUnique(a(10), SafeStr(v(r, OL_COMMENT)))
+            q = OlVal(v, r, cols, OC_ORDERQTY)
+            If IsNumeric(q) And Not IsEmpty(q) Then a(4) = a(4) + CDbl(q)
+            a(5) = AddUnique(a(5), SafeStr(OlVal(v, r, cols, OC_ORDERNO)))
+            a(6) = AddUnique(a(6), SafeStr(OlVal(v, r, cols, OC_SUPPLIER)))
+            If a(7) = "" Then a(7) = CleanNum(SafeStr(OlVal(v, r, cols, OC_SAPID)))
+            ' KANBAN "yes" = self-pick stock (counted as 9999, like DECMS Kanban); a number = DECMS stock
+            kb = OlVal(v, r, cols, OC_KANBAN): kbNum = 0
+            If IsNumeric(kb) And Not IsEmpty(kb) Then
+                kbNum = CDbl(kb)
+            ElseIf LCase$(Trim$(SafeStr(kb))) = "yes" Or LCase$(Trim$(SafeStr(kb))) = "ja" Or LCase$(Trim$(SafeStr(kb))) = "x" Then
+                kbNum = 9999
+            End If
+            If kbNum > 0 Then a(8) = MaxV(a(8), kbNum)
+            a(9) = AddUnique(a(9), SafeStr(OlVal(v, r, cols, OC_STATUS)))
+            a(10) = AddUnique(a(10), SafeStr(OlVal(v, r, cols, OC_COMMENT)))
             a(11) = a(11) + 1
             d(pid) = a
         End If
     Next r
-    If d.Count = 0 Then Err.Raise vbObjectError + 303, , "No part numbers found in column C of the order list."
+    If d.Count = 0 Then Err.Raise vbObjectError + 303, , "No part numbers found in the 'Material ID' column of the order list."
 
     ReDim out(1 To d.Count, 1 To 13)
     For Each key In ord
@@ -644,7 +707,7 @@ Private Sub WriteOrderList(v As Variant, ByVal source As String)
     If ws.AutoFilterMode Then ws.AutoFilterMode = False
     ws.Cells.Clear
     ws.Cells.Font.Name = "Arial": ws.Cells.Font.Size = 9
-    HeaderRow ws, 1, Array("Part number", "Rev", "Description", "Order status", "Expected", "Order qty", "Order no.", "Supplier", "SAP ID", "Stock DECMS", "Status (order list)", "Comment (order list)", "Lines")
+    HeaderRow ws, 1, Array("Part number", "Rev", "Description", "Order status", "Expected", "Order qty", "Order no.", "Supplier", "SAP ID", "Kanban / DECMS stock", "Status (order list)", "Comment (order list)", "Lines")
     ws.Range("A2:A" & k + 1).NumberFormat = "@"
     ws.Range("G2:G" & k + 1).NumberFormat = "@"
     ws.Range("I2:I" & k + 1).NumberFormat = "@"
@@ -661,11 +724,17 @@ Private Sub WriteOrderList(v As Variant, ByVal source As String)
            "The order list itself was opened read-only and not changed.", vbInformation
 End Sub
 
+' order status of one order list line
+'   On order:    Ordered, Confirmed, Delay, partially delivered (old list: confirmed, P.O., wait for conf.)
+'   Delivered:   Received, In KANBAN (old list: available, on site)
+'   Not ordered: everything else (BANF / Demand / Inquiry needed, empty ...)
 Private Function OrderClass(ByVal s As String) As String
     s = LCase$(Trim$(Replace(s, Chr(160), " ")))
-    If s Like "confirmed*" Or s Like "p.o*" Or s Like "po *" Or s Like "wait for conf*" Or s Like "waiting for conf*" Then
+    If s Like "ordered*" Or s Like "confirmed*" Or s Like "delay*" Or s Like "partial*" Or _
+       s Like "p.o*" Or s Like "po *" Or s Like "wait for conf*" Or s Like "waiting for conf*" Then
         OrderClass = "On order"
-    ElseIf s Like "available*" Or s Like "on site*" Then
+    ElseIf s Like "received*" Or s Like "in kanban*" Or s Like "kanban*" Or s Like "delivered*" Or _
+           s Like "available*" Or s Like "on site*" Then
         OrderClass = "Delivered"
     Else
         OrderClass = "Not ordered"
@@ -832,7 +901,7 @@ Public Sub RefreshStatus(Optional ByVal quiet As Boolean = False)
             If SafeStr(o(0)) <> "" Or SafeStr(o(1)) <> "" Or SafeStr(o(2)) <> "" Then k = k + 1
         End If
     Next key
-    ReDim out(1 To Application.Max(k, 1), 1 To 14): ReDim prio(1 To Application.Max(k, 1))
+    ReDim out(1 To Application.Max(k, 1), 1 To 15): ReDim prio(1 To Application.Max(k, 1))
     k = 0
     For Each key In ord
         k = k + 1
@@ -853,6 +922,7 @@ Public Sub RefreshStatus(Optional ByVal quiet As Boolean = False)
             If ToNum(o(5)) > lineS Then lineS = ToNum(o(5))           ' DECMS / Kanban (9999)
             out(k, 8) = o(0): out(k, 9) = o(1)
             out(k, 10) = SafeStr(o(3)) & IIf(SafeStr(o(2)) <> "", " / PO " & SafeStr(o(2)), "")
+            out(k, 15) = SafeStr(o(2))                                   ' order no. (shown in Status)
             out(k, 11) = SafeStr(o(6)) & IIf(SafeStr(o(7)) <> "", " – " & SafeStr(o(7)), "")
         ElseIf haveOL Then
             out(k, 8) = "Not in order list"
@@ -915,10 +985,10 @@ Public Sub RefreshStatus(Optional ByVal quiet As Boolean = False)
     Next i
     Dim sorted() As Variant
     Dim colMap As Variant
-    colMap = Array(1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14)     ' supplier/PO and order list comment are not shown
-    ReDim sorted(1 To Application.Max(k, 1), 1 To 12)
+    colMap = Array(1, 2, 3, 4, 5, 6, 7, 8, 15, 9, 12, 13, 14)     ' order no. after order status; supplier and order list comment are not shown
+    ReDim sorted(1 To Application.Max(k, 1), 1 To 13)
     For i = 1 To k
-        For j = 1 To 12: sorted(i, j) = out(idx(i), colMap(j - 1)): Next j
+        For j = 1 To 13: sorted(i, j) = out(idx(i), colMap(j - 1)): Next j
     Next i
 
     ' write the Status sheet
@@ -931,30 +1001,31 @@ Public Sub RefreshStatus(Optional ByVal quiet As Boolean = False)
     wsS.Range("A2").Value = "Yellow columns are yours (kept on every update). ""Manual status"" overrides the status, e.g. Resolved or Not needed."
     wsS.Range("A2").Font.Color = RGB(128, 128, 128): wsS.Range("A2").Font.Italic = True
     HeaderRow wsS, ST_HDR, Array("Status", "Part number", "Description", "Need", "SAP stock (SHIELD)", "Line / Kanban stock", "CSP Hall", _
-                                 "Order status", "Expected", "Manual status", "Owner", "Comment")
-    For j = 10 To 12: wsS.Cells(ST_HDR, j).Interior.Color = RGB(127, 96, 0): Next j
+                                 "Order status", "Order no.", "Expected", "Manual status", "Owner", "Comment")
+    For j = 11 To 13: wsS.Cells(ST_HDR, j).Interior.Color = RGB(127, 96, 0): Next j
     If k > 0 Then
         wsS.Range(wsS.Cells(ST_HDR + 1, 2), wsS.Cells(ST_HDR + k, 2)).NumberFormat = "@"
-        wsS.Range(wsS.Cells(ST_HDR + 1, 9), wsS.Cells(ST_HDR + k, 9)).NumberFormat = "dd.mm.yyyy"
+        wsS.Range(wsS.Cells(ST_HDR + 1, 9), wsS.Cells(ST_HDR + k, 9)).NumberFormat = "@"
+        wsS.Range(wsS.Cells(ST_HDR + 1, 10), wsS.Cells(ST_HDR + k, 10)).NumberFormat = "dd.mm.yyyy"
         wsS.Range(wsS.Cells(ST_HDR + 1, 4), wsS.Cells(ST_HDR + k, 6)).NumberFormat = "0.##"
-        wsS.Cells(ST_HDR + 1, 1).Resize(k, 12).Value = sorted
-        With wsS.Range(wsS.Cells(ST_HDR + 1, 1), wsS.Cells(ST_HDR + k, 12))
+        wsS.Cells(ST_HDR + 1, 1).Resize(k, 13).Value = sorted
+        With wsS.Range(wsS.Cells(ST_HDR + 1, 1), wsS.Cells(ST_HDR + k, 13))
             .Borders.LineStyle = xlContinuous: .Borders.Color = RGB(217, 217, 217)
             .VerticalAlignment = xlTop
         End With
-        wsS.Range(wsS.Cells(ST_HDR + 1, 10), wsS.Cells(ST_HDR + k + 50, 12)).Interior.Color = RGB(255, 249, 229)
+        wsS.Range(wsS.Cells(ST_HDR + 1, 11), wsS.Cells(ST_HDR + k + 50, 13)).Interior.Color = RGB(255, 249, 229)
         wsS.Range(wsS.Cells(ST_HDR + 1, 1), wsS.Cells(ST_HDR + k, 1)).Font.Bold = True
         For i = 1 To k
             wsS.Cells(ST_HDR + i, 1).Interior.Color = StatusColor(SafeStr(sorted(i, 1)))
         Next i
-        With wsS.Range(wsS.Cells(ST_HDR + 1, 10), wsS.Cells(ST_HDR + k + 50, 10)).Validation
+        With wsS.Range(wsS.Cells(ST_HDR + 1, 11), wsS.Cells(ST_HDR + k + 50, 11)).Validation
             .Delete
             .Add Type:=xlValidateList, AlertStyle:=xlValidAlertInformation, _
                  Formula1:=Join(Array("Resolved", "Not needed", "Available"), Application.International(xlListSeparator))
         End With
     End If
-    SetWidths wsS, Array(20, 18, 34, 7, 10, 10, 20, 15, 11, 14, 10, 40)
-    wsS.Range(wsS.Cells(ST_HDR, 1), wsS.Cells(ST_HDR + Application.Max(k, 1), 12)).AutoFilter
+    SetWidths wsS, Array(20, 18, 34, 7, 10, 10, 20, 15, 16, 11, 14, 10, 40)
+    wsS.Range(wsS.Cells(ST_HDR, 1), wsS.Cells(ST_HDR + Application.Max(k, 1), 13)).AutoFilter
     wsS.Activate
     ActiveWindow.FreezePanes = False
     wsS.Cells(ST_HDR + 1, 3).Select
